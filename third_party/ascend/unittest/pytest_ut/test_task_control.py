@@ -207,7 +207,7 @@ def test_temporary_filter_preserves_other_ir(policy):
     "[BMU_PLAN_FALLBACK] UB allocation plan was rejected",
 ])
 def test_compile_fallback_rebuilds_original_options(policy, diagnostic):
-    data = metadata(enable_auto_early_start=True, enable_bmu_plan=None,
+    data = metadata(enable_auto_early_start=False, enable_bmu_plan=True,
                     enable_early_start=True, set_workspace_multibuffer=3,
                     disable_auto_blockify_loop=False,
                     disable_hivm_kernel_end_barrier=False)
@@ -232,7 +232,7 @@ def test_compile_fallback_rebuilds_original_options(policy, diagnostic):
     assert binary == b"baseline"
     assert len(calls) == 2
     assert calls[0]["set_workspace_multibuffer"] == 0
-    assert calls[0]["disable_auto_blockify_loop"] is True
+    assert calls[0]["disable_auto_blockify_loop"] is False
     assert data["set_workspace_multibuffer"] == 3
     assert data["disable_auto_blockify_loop"] is False
     assert data["enable_auto_early_start"] is False
@@ -246,6 +246,8 @@ def test_compile_fallback_rebuilds_original_options(policy, diagnostic):
 @pytest.mark.parametrize("options,diagnostic", [
     ({"enable_bmu_plan": False}, "error: bmu plan: unsupported"),
     ({"enable_bmu_plan": True, "has_wait_prev_task": True}, "error: bmu plan: unsupported"),
+    ({"enable_bmu_plan": True, "enable_auto_early_start": True}, "error: bmu plan: unsupported"),
+    ({"enable_bmu_plan": True, "conservative_task_wait": True}, "error: bmu plan: unsupported"),
     ({"enable_bmu_plan": True}, "error: unrelated failure\nIR dump: bmu.region_alloc"),
 ])
 def test_compile_fallback_does_not_mask_other_failures(policy, options, diagnostic):
@@ -297,7 +299,7 @@ def test_successful_bmu_compilation_keeps_effective_metadata(policy):
 
 @pytest.mark.parametrize("rejection", ["remark", "error"])
 @pytest.mark.parametrize("auto_mode", [False, True])
-def test_public_compiler_retries_command_and_binary(policy, monkeypatch, rejection, auto_mode):
+def test_public_compiler_retries_only_ordinary_bmu(policy, monkeypatch, rejection, auto_mode):
     namespace = policy.linalg_to_bin_enable_npu_compile_910_95.__globals__
     raw = ast.parse((Path(__file__).resolve().parents[2] / "backend/compiler.py").read_text())
     function = next(n for n in raw.body if isinstance(n, ast.FunctionDef) and
@@ -344,6 +346,17 @@ def test_public_compiler_retries_command_and_binary(policy, monkeypatch, rejecti
         return subprocess.CompletedProcess(command, 0, stdout=b"UB size = 512 bits", stderr=stderr)
 
     monkeypatch.setattr(subprocess, "run", run)
+    if auto_mode:
+        expected_error = (subprocess.CalledProcessError if rejection == "error"
+                          else policy._BmuCompileFallback)
+        with pytest.raises(expected_error):
+            policy.linalg_to_bin_enable_npu_compile_910_95(source, data, options)
+        assert len(commands) == 1
+        assert "--enable-bmu-plan=True" in commands[0]
+        assert "--enable-auto-early-start=True" in commands[0]
+        assert data["enable_bmu_plan"] is True
+        return
+
     with pytest.warns(RuntimeWarning):
         result = policy.linalg_to_bin_enable_npu_compile_910_95(source, data, options)
     assert result == b"baseline"
@@ -355,7 +368,7 @@ def test_public_compiler_retries_command_and_binary(policy, monkeypatch, rejecti
     assert "--custom-aiv-number=72" in second
     assert "--enable-bmu-plan=True" in first
     assert "--set-workspace-multibuffer=0" in first
-    assert ("--enable-auto-blockify-loop" not in first) == auto_mode
+    assert "--enable-auto-blockify-loop" in first
     assert "--enable-bmu-plan=False" in second
     assert "--enable-auto-early-start=False" in second
     assert "--enable-conservative-task-wait=true" in second

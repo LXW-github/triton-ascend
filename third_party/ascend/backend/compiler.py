@@ -563,7 +563,11 @@ def _check_bmu_compile_fallback(result, metadata):
 
 
 def _bmu_compile_fallback_reason(error, metadata):
-    if not metadata.get("enable_bmu_plan") or metadata.get("has_wait_prev_task"):
+    # The compiler owns the conservative BMU fallback for task-ordered plans.
+    if (not metadata.get("enable_bmu_plan")
+            or metadata.get("has_wait_prev_task")
+            or metadata.get("enable_auto_early_start")
+            or metadata.get("conservative_task_wait")):
         return None
     if isinstance(error, _BmuCompileFallback):
         return str(error)
