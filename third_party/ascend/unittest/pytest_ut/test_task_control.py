@@ -6,7 +6,6 @@ import re
 import shlex
 import subprocess
 import tempfile
-import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,15 +22,13 @@ def policy():
              "_set_bisheng_mllvm_option", "_task_control_bisheng_options",
              "_parse_linalg_metadata", "_parse_ttir_metadata", "_drop_get_next_task",
              "_bmu_mix_compile_options",
-             "_BmuCompileFallback", "_check_bmu_compile_fallback",
-             "_bmu_compile_fallback_reason", "_compile_with_bmu_fallback",
              "_finalize_program_launch_policy", "get_auto_bind_sub_block_option",
-             "linalg_to_bin_enable_npu_compile_910_95", "_linalg_to_bin_enable_npu_compile_910_95_once"}
+             "linalg_to_bin_enable_npu_compile_910_95"}
     nodes = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
     utils = source.with_name("utils.py")
     a6_resolver = next(node for node in ast.parse(utils.read_text()).body
                        if isinstance(node, ast.FunctionDef) and node.name == "is_a6_target_arch")
-    namespace = {"re": re, "subprocess": subprocess, "warnings": warnings,
+    namespace = {"re": re, "subprocess": subprocess,
                  "Path": Path, "os": os, "tempfile": tempfile, "ctypes": ctypes, "shlex": shlex,
                  "_get_auto_blockify_blacklist_reasons": lambda _ir: []}
     exec(compile(ast.Module(body=[a6_resolver, *nodes], type_ignores=[]), str(source), "exec"), namespace)
@@ -199,111 +196,17 @@ def test_temporary_filter_preserves_other_ir(policy):
 
 
 @pytest.mark.parametrize("diagnostic", [
-    "error: mark-tail-buffers: cannot trace an output",
-    "error: bmu plan: grouped allocations exceed the ring capacity",
+    None,
+    "error: bmu plan: capacity",
     "error: bmu sync: invalid shared access or insufficient event IDs",
-    "error: 'bmu.region_free' op access is not ordered before release",
-    "error: bmu task wait prefix: synchronization may precede the wait",
-    "[BMU_PLAN_FALLBACK] UB allocation plan was rejected",
+    "error: BMU LLVM contract: launch manifest was lost during lowering",
 ])
-def test_compile_fallback_rebuilds_original_options(policy, diagnostic):
-    data = metadata(enable_auto_early_start=False, enable_bmu_plan=True,
-                    enable_early_start=True, set_workspace_multibuffer=3,
-                    disable_auto_blockify_loop=False,
-                    disable_hivm_kernel_end_barrier=False)
-    source = "original module"
-    calls = []
-
-    def compile_once(ir, current, _opt):
-        assert ir is source
-        policy._parse_task_control_metadata(ir, current)
-        calls.append(dict(current))
-        if len(calls) == 1:
-            current["workspace_size"] = 4096
-            if "[BMU_PLAN_FALLBACK]" in diagnostic:
-                policy._check_bmu_compile_fallback(SimpleNamespace(stderr=diagnostic.encode()), current)
-            raise subprocess.CalledProcessError(1, ["bishengir-compile"], stderr=diagnostic.encode())
-        assert "workspace_size" not in current
-        current["workspace_size"] = 128
-        return b"baseline"
-
-    with pytest.warns(RuntimeWarning, match="fell back to the static plan"):
-        binary = policy._compile_with_bmu_fallback(compile_once, source, data, None)
-    assert binary == b"baseline"
-    assert len(calls) == 2
-    assert calls[0]["set_workspace_multibuffer"] == 0
-    assert calls[0]["disable_auto_blockify_loop"] is False
-    assert data["set_workspace_multibuffer"] == 3
-    assert data["disable_auto_blockify_loop"] is False
-    assert data["enable_auto_early_start"] is False
-    assert data["enable_bmu_plan"] is False
-    assert data["enable_early_start"] is True
-    assert data["disable_hivm_kernel_end_barrier"] is False
-    assert data["conservative_task_wait"] is True
-    assert data["workspace_size"] == 128
-
-
-@pytest.mark.parametrize("options,diagnostic", [
-    ({"enable_bmu_plan": False}, "error: bmu plan: unsupported"),
-    ({"enable_bmu_plan": True, "has_wait_prev_task": True}, "error: bmu plan: unsupported"),
-    ({"enable_bmu_plan": True, "enable_auto_early_start": True}, "error: bmu plan: unsupported"),
-    ({"enable_bmu_plan": True, "conservative_task_wait": True}, "error: bmu plan: unsupported"),
-    ({"enable_bmu_plan": True}, "error: unrelated failure\nIR dump: bmu.region_alloc"),
-])
-def test_compile_fallback_does_not_mask_other_failures(policy, options, diagnostic):
-    data = metadata(**options)
-    before = dict(data)
-    error = subprocess.CalledProcessError(1, ["compiler"], stderr=diagnostic.encode())
-    calls = []
-
-    def compile_once(_source, current, _opt):
-        calls.append(current)
-        raise error
-
-    with pytest.raises(subprocess.CalledProcessError) as caught:
-        policy._compile_with_bmu_fallback(compile_once, "IR", data, None)
-    assert caught.value is error
-    assert len(calls) == 1
-    assert data == before
-
-
-def test_compile_fallback_retries_only_once(policy):
-    data = metadata(enable_bmu_plan=True, set_workspace_multibuffer=2)
-    before = dict(data)
-    calls = []
-
-    def compile_once(_source, current, _opt):
-        calls.append(current)
-        raise subprocess.CalledProcessError(1, ["compiler"], stderr=b"error: bmu plan: unsupported")
-
-    with pytest.warns(RuntimeWarning), pytest.raises(subprocess.CalledProcessError):
-        policy._compile_with_bmu_fallback(compile_once, "IR", data, None)
-    assert len(calls) == 2
-    assert data == before
-
-
-def test_successful_bmu_compilation_keeps_effective_metadata(policy):
-    data = metadata(enable_auto_early_start=True, set_workspace_multibuffer=2)
-
-    def compile_once(source, current, _opt):
-        policy._parse_task_control_metadata(source, current)
-        current["workspace_size"] = 64
-        return b"optimized"
-
-    assert policy._compile_with_bmu_fallback(compile_once, "IR", data, None) == b"optimized"
-    assert data["enable_bmu_plan"] is True
-    assert data["set_workspace_multibuffer"] == 0
-    assert data["workspace_size"] == 64
-    assert "bmu_plan_fallback_reason" not in data
-
-
-@pytest.mark.parametrize("rejection", ["remark", "error"])
 @pytest.mark.parametrize("auto_mode", [False, True])
-def test_public_compiler_retries_only_ordinary_bmu(policy, monkeypatch, rejection, auto_mode):
+def test_public_compiler_invokes_bishengir_once(policy, monkeypatch, diagnostic, auto_mode):
     namespace = policy.linalg_to_bin_enable_npu_compile_910_95.__globals__
     raw = ast.parse((Path(__file__).resolve().parents[2] / "backend/compiler.py").read_text())
     function = next(n for n in raw.body if isinstance(n, ast.FunctionDef) and
-                    n.name == "_linalg_to_bin_enable_npu_compile_910_95_once")
+                    n.name == "linalg_to_bin_enable_npu_compile_910_95")
     keys = {n.slice.value for n in ast.walk(function) if isinstance(n, ast.Subscript) and
             isinstance(n.value, ast.Name) and n.value.id == "metadata" and
             isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str)}
@@ -334,51 +237,43 @@ def test_public_compiler_retries_only_ordinary_bmu(policy, monkeypatch, rejectio
     }
     for key, value in stubs.items():
         monkeypatch.setitem(namespace, key, value)
+    before = data.copy()
     commands = []
+    compiler_errors = []
 
-    def run(command, **_kwargs):
+    def run(command, **kwargs):
         commands.append(command)
+        assert kwargs["check"] is True
         assert Path(command[1]).read_text() == source
-        if len(commands) == 1 and rejection == "error":
-            raise subprocess.CalledProcessError(1, command, stderr=b"error: bmu plan: capacity")
-        Path(command[-1] + ".o").write_bytes(b"rejected" if len(commands) == 1 else b"baseline")
-        stderr = b"[BMU_PLAN_FALLBACK] rejected" if len(commands) == 1 else b""
+        if diagnostic is not None:
+            error = subprocess.CalledProcessError(1, command, stderr=diagnostic.encode())
+            compiler_errors.append(error)
+            raise error
+        Path(command[-1] + ".o").write_bytes(b"compiled")
+        # An older compiler can return a valid object with this status line.
+        stderr = b"[BMU_PLAN_FALLBACK] local allocation plan was rejected"
         return subprocess.CompletedProcess(command, 0, stdout=b"UB size = 512 bits", stderr=stderr)
 
     monkeypatch.setattr(subprocess, "run", run)
-    if auto_mode:
-        expected_error = (subprocess.CalledProcessError if rejection == "error"
-                          else policy._BmuCompileFallback)
-        with pytest.raises(expected_error):
-            policy.linalg_to_bin_enable_npu_compile_910_95(source, data, options)
-        assert len(commands) == 1
-        assert "--enable-bmu-plan=True" in commands[0]
-        assert "--enable-auto-early-start=True" in commands[0]
+    if diagnostic is None:
+        assert policy.linalg_to_bin_enable_npu_compile_910_95(source, data, options) == b"compiled"
+        assert data["required_ub_bits"] == 512
         assert data["enable_bmu_plan"] is True
-        return
-
-    with pytest.warns(RuntimeWarning):
-        result = policy.linalg_to_bin_enable_npu_compile_910_95(source, data, options)
-    assert result == b"baseline"
-    assert len(commands) == 2
-    first, second = commands
-    assert "--custom-aic-number=36" in first
-    assert "--custom-aic-number=36" in second
-    assert "--custom-aiv-number=72" in first
-    assert "--custom-aiv-number=72" in second
-    assert "--enable-bmu-plan=True" in first
-    assert "--set-workspace-multibuffer=0" in first
-    assert "--enable-auto-blockify-loop" in first
-    assert "--enable-bmu-plan=False" in second
-    assert "--enable-auto-early-start=False" in second
-    assert "--enable-conservative-task-wait=true" in second
-    assert "--set-workspace-multibuffer=3" in second
-    assert "--enable-auto-blockify-loop" in second
-    assert "--disable-hivm-kernel-end-barrier" not in second
-    assert any("--early-start-enable=true" in arg for arg in second)
-    assert any("--cce-insert-wait-prev-task-enable=false" in arg for arg in second)
-    assert data["required_ub_bits"] == 512
-    assert data["enable_bmu_plan"] is False
+        assert data["set_workspace_multibuffer"] == 0
+    else:
+        with pytest.raises(subprocess.CalledProcessError) as caught:
+            policy.linalg_to_bin_enable_npu_compile_910_95(source, data, options)
+        assert caught.value is compiler_errors[0]
+        assert data == before
+    assert len(commands) == 1
+    command = commands[0]
+    assert "--custom-aic-number=36" in command
+    assert "--custom-aiv-number=72" in command
+    assert "--enable-bmu-plan=True" in command
+    assert f"--enable-auto-early-start={auto_mode}" in command
+    assert "--set-workspace-multibuffer=0" in command
+    assert ("--enable-auto-blockify-loop" in command) == (not auto_mode)
+    assert any("--early-start-enable=true" in arg for arg in command)
 
 
 @pytest.mark.parametrize("slices", [16, 24, 32])
@@ -417,29 +312,6 @@ def test_bmu_plan_keeps_manual_wait_and_dependency_priority(policy):
     policy._parse_task_control_metadata('module attributes {hivm.task_overlap = "depends"} {}', dependent)
     assert dependent["conservative_task_wait"] and not dependent["enable_auto_early_start"]
     assert dependent["enable_bmu_plan"]
-
-
-@pytest.mark.parametrize("diagnostic", [
-    "BMU final contract: allocation precedes reset",
-    "BMU LLVM contract: launch manifest was lost during lowering",
-    "BMU final contract: real allocations and padding must complete exactly one round",
-    "BMU LLVM contract: cursor padding was lost during lowering",
-    "bmu plan: cursor padding requires a straight-line program and scalar task wait",
-])
-def test_final_verification_failure_rebuilds_original_input(policy, diagnostic):
-    data = metadata(enable_bmu_plan=True)
-    calls = []
-
-    def compile_once(source, current, _options):
-        calls.append(source)
-        if current["enable_bmu_plan"]:
-            raise subprocess.CalledProcessError(1, ["compiler"], stderr=f"error: {diagnostic}".encode())
-        return b"static"
-
-    with pytest.warns(RuntimeWarning, match="fell back to the static plan"):
-        assert policy._compile_with_bmu_fallback(compile_once, "original IR", data, None) == b"static"
-    assert calls == ["original IR", "original IR"]
-    assert data["bmu_plan_fallback_reason"] == diagnostic
 
 
 @pytest.mark.parametrize("slices", [0, 48, -1, "unused"])

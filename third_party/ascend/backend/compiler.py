@@ -551,60 +551,6 @@ def _bmu_mix_compile_options(metadata):
     return [f"--bmu-mix-static-ub-slices={metadata.get('bmu_mix_static_ub_slices', 24)}"]
 
 
-class _BmuCompileFallback(RuntimeError):
-    pass
-
-
-def _check_bmu_compile_fallback(result, metadata):
-    if metadata.get("enable_bmu_plan"):
-        stderr = (result.stderr or b"").decode("utf-8", errors="replace")
-        if "[BMU_PLAN_FALLBACK]" in stderr:
-            raise _BmuCompileFallback("the UB allocation plan was rejected")
-
-
-def _bmu_compile_fallback_reason(error, metadata):
-    # The compiler owns the conservative BMU fallback for task-ordered plans.
-    if (not metadata.get("enable_bmu_plan")
-            or metadata.get("has_wait_prev_task")
-            or metadata.get("enable_auto_early_start")
-            or metadata.get("conservative_task_wait")):
-        return None
-    if isinstance(error, _BmuCompileFallback):
-        return str(error)
-    stderr = (error.stderr or b"").decode("utf-8", errors="replace")
-    match = re.search(
-        r"error:\s*((?:mark-tail-buffers:|bmu plan:|bmu sync:|bmu task wait prefix:|BMU final contract:|BMU LLVM contract:|"
-        r"'bmu\.region_(?:alloc|addr|free)' op)[^\n]*)", stderr)
-    return match.group(1) if match else None
-
-
-def _compile_with_bmu_fallback(compile_once, source, metadata, opt):
-    original = dict(metadata)
-    attempt = dict(original)
-    try:
-        binary = compile_once(source, attempt, opt)
-    except (_BmuCompileFallback, subprocess.CalledProcessError) as error:
-        reason = _bmu_compile_fallback_reason(error, attempt)
-        if reason is None:
-            raise
-        # Rebuild from the original source and options, never from partially
-        # transformed IR or metadata from the rejected attempt.
-        attempt = dict(original)
-        attempt.update(
-            enable_bmu_plan=False,
-            enable_auto_early_start=False,
-            enable_early_start=original.get("enable_early_start"),
-            disable_hivm_kernel_end_barrier=False,
-            conservative_task_wait=True,
-            bmu_plan_fallback_reason=reason,
-        )
-        warnings.warn(f"BMU compilation fell back to the static plan: {reason}", RuntimeWarning, stacklevel=2)
-        binary = compile_once(source, attempt, opt)
-    metadata.clear()
-    metadata.update(attempt)
-    return binary
-
-
 def _parse_linalg_metadata(linalg: str, metadata: dict):
     """
     Parse Linalg IR to extract metadata required for NPU compilation.
@@ -804,11 +750,8 @@ def try_compile_with_config(linalg: str, ub_config: Dict[str, Any], metadata: di
 
 
 def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
-    return _compile_with_bmu_fallback(_linalg_to_bin_enable_npu_compile_910_95_once, linalg, metadata, opt)
-
-
-def _linalg_to_bin_enable_npu_compile_910_95_once(linalg: str, metadata, opt):
-    linalg, metadata = _parse_linalg_metadata(linalg, metadata)
+    result_metadata = metadata
+    linalg, metadata = _parse_linalg_metadata(linalg, dict(metadata))
     _finalize_program_launch_policy(metadata, opt)
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_file_name = "kernel.mlir"
@@ -1044,8 +987,6 @@ def _linalg_to_bin_enable_npu_compile_910_95_once(linalg: str, metadata, opt):
         if opt.debug:
             _save_npuir_debug_output(ret.stdout, ret.stderr, tmpdir, metadata["hash"])
 
-        _check_bmu_compile_fallback(ret, metadata)
-
         stdout_str = ret.stdout.decode('utf-8') if ret.stdout else ''
         match = re.search(r'UB\s+size\s*=\s*(\d+)\s*bits', stdout_str)
         if match:
@@ -1069,7 +1010,9 @@ def _linalg_to_bin_enable_npu_compile_910_95_once(linalg: str, metadata, opt):
                                             "sync_block_lock_layout")
             __get_metadata_attr_by_callback(lib, "_infer_sync_block_lock_init_function", metadata, "lock_init_val")
 
-        return Path(bin_path).read_bytes()
+        binary = Path(bin_path).read_bytes()
+    result_metadata.update(metadata)
+    return binary
 
 
 def linalg_to_bin_enable_npu_compile_A2_A3(linalg: str, metadata, opt):
